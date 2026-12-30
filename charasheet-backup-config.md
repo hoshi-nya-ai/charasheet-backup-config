@@ -23,6 +23,7 @@
 - 読み込み結果は1件ごとにメッセージ表示（例：「○○」を読み込みました／「○○」を更新しました／失敗理由）。
 - 同じURLを再読み込みすると新規追加ではなく上書き更新（成長反映）。ただしロストの手動設定は再読み込みで上書きしない。
 - 立ち絵は画像URLだけ保存してサムネ表示する（画像ファイル自体は保存しない）。読み込みに失敗した画像は、名前の頭文字を大きく表示するプレースホルダに切り替える。
+- いあきゃらは閲覧ページのHTML解析では取得できない（JS描画のため名前等がHTMLに入っていない）。公式API `apiv3.iachara.com` 経由で取得する：`POST /v3/auth/guestToken` でゲストトークンを取り、Firebase Auth（identitytoolkit `accounts:signInWithCustomToken`）でIDトークンに交換し、`GET /v3/charasheet/<id>` をBearer認証で読む。FirebaseのWeb APIキーは閲覧ページのJSバンドルから実行時に取得し、IDトークンと一緒にキャッシュする。プロフィール・能力値・技能（初期値＋職業／興味／成長／その他の振り分けポイント）・派生値・武器・持ち物・メモ・アイコン・テーマカラーを取り込む。
 - いあきゃらが障害・到達不可のときは、その旨のエラーメッセージを返す（コード内の文言どおり）。
 
 ### 一覧・検索・絞り込み
@@ -2336,64 +2337,213 @@ async function parseNakotas(url: URL): Promise<Parsed> {
 }
 
 // ---------- いあきゃら ----------
+// 閲覧ページはJS描画でHTMLにキャラシ内容が入っていないため、公式API
+// apiv3.iachara.com 経由で取得する。ゲストトークンを取り、Firebase Authで
+// IDトークンに交換して GET /v3/charasheet/<id> を読む。
+let iacharaTokenCache: { idToken: string; expiresAt: number } | null = null;
+
+async function fetchJson(
+  url: string,
+  init?: RequestInit,
+): Promise<{ status: number; json: Record<string, unknown> }> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      "user-agent": UA,
+      "content-type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+    signal: AbortSignal.timeout(25000),
+  });
+  let json: Record<string, unknown> = {};
+  try {
+    json = obj(await res.json());
+  } catch {
+    json = {};
+  }
+  return { status: res.status, json };
+}
+
+/** FirebaseのWeb APIキーを閲覧ページのJSバンドルから取得する */
+async function iacharaFirebaseApiKey(id: string): Promise<string> {
+  const page = await fetchText(`https://iachara.com/view/${id}`);
+  const chunk = page.text.match(
+    /\/_next\/static\/chunks\/pages\/_app-[^"]+\.js/,
+  )?.[0];
+  if (!chunk) throw new Error("iachara bundle not found");
+  const bundle = await fetchText(`https://iachara.com${chunk}`);
+  const key = bundle.text.match(/AIza[0-9A-Za-z_-]{20,}/)?.[0];
+  if (!key) throw new Error("iachara firebase key not found");
+  return key;
+}
+
+async function iacharaIdToken(id: string): Promise<string> {
+  if (iacharaTokenCache && iacharaTokenCache.expiresAt > Date.now() + 60000)
+    return iacharaTokenCache.idToken;
+  const guest = await fetchJson(
+    "https://apiv3.iachara.com/v3/auth/guestToken",
+    { method: "POST", body: "{}" },
+  );
+  const customToken = str(guest.json.token);
+  if (guest.status < 200 || guest.status >= 300 || !customToken)
+    throw new Error("iachara guest token failed");
+  const apiKey = await iacharaFirebaseApiKey(id);
+  const auth = await fetchJson(
+    `https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=${apiKey}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ token: customToken, returnSecureToken: true }),
+    },
+  );
+  const idToken = str(auth.json.idToken);
+  if (auth.status < 200 || auth.status >= 300 || !idToken)
+    throw new Error("iachara firebase auth failed");
+  const expiresIn = num(auth.json.expiresIn) ?? 3600;
+  iacharaTokenCache = {
+    idToken,
+    expiresAt: Date.now() + expiresIn * 1000,
+  };
+  return idToken;
+}
+
 async function parseIachara(url: URL): Promise<Parsed> {
   const m = url.pathname.match(/^\/view\/(\d+)/);
   if (!m) throw new Error("いあきゃらのURL形式が分かりませんでした（/view/数字）");
   const id = m[1] as string;
-  const { status, text } = await fetchText(`https://iachara.com/view/${id}`);
-  if (status === 503 || text.includes("サーバー障害"))
+  let root: Record<string, unknown>;
+  try {
+    const idToken = await iacharaIdToken(id);
+    const res = await fetchJson(
+      `https://apiv3.iachara.com/v3/charasheet/${id}`,
+      { headers: { authorization: `Bearer ${idToken}` } },
+    );
+    if (res.status === 503)
+      throw new Error(
+        "いあきゃらは現在サーバー障害中で読み込めません。復旧したらこのURLでもう一度読み込んでください",
+      );
+    if (res.status !== 200) throw new Error("iachara api error");
+    root = obj(res.json.data);
+  } catch (e) {
+    if (e instanceof Error && e.message.includes("サーバー障害")) throw e;
     throw new Error(
       "いあきゃらは現在サーバー障害中で読み込めません。復旧したらこのURLでもう一度読み込んでください",
     );
-  if (status !== 200) throw new Error("いあきゃらのキャラシを読み込めませんでした");
-  const vis = visibleText(text);
-  const title = ogContent(text, "title") ?? "";
-  const name =
-    vis.match(/キャラクター名[:：]?\s*\n?\s*(.+)/)?.[1]?.trim() ||
-    title.replace(/\s*[|｜-].*$/, "").trim();
+  }
+  const sheet = obj(root.data);
+  const profile = obj(sheet.profile);
+  const name = str(profile.name) || str(root.name);
   if (!name) throw new Error("いあきゃらのキャラシが見つかりませんでした");
+  const is7 = str(sheet.version).startsWith("7");
+  const edition = is7 ? "7版" : "6版";
   const data = emptyData();
+  const abilities = obj(sheet.abilities);
   const ab: Record<string, number | null> = {};
   for (const k of ABILITY_KEYS) {
-    const mm = vis.match(new RegExp(`\\b${k}\\b[^0-9]{0,6}(\\d{1,3})`));
-    ab[k] = mm ? Number(mm[1]) : null;
+    const a = obj(abilities[k.toLowerCase()]);
+    const v = num(a.value);
+    ab[k] = v == null ? null : v + (num(a.fixedDiff) ?? 0);
   }
   data.abilities = abilityList(ab);
-  const is7 = (ab.STR ?? 0) > 30;
-  const edition = is7 ? "7版" : "6版";
-  const seenSkills = new Map<string, Skill>();
-  for (const mm of vis.matchAll(/《([^》]{1,30})》\s*(\d{1,3})\s*[%％]/g)) {
-    const sname = (mm[1] ?? "").trim();
-    if (!sname) continue;
-    const value = Number(mm[2]);
-    const base = standardSkillBase(sname, edition, ab);
-    const prev = seenSkills.get(sname);
-    if (prev && (prev.value ?? 0) >= value) continue;
-    seenSkills.set(sname, {
-      name: sname,
-      value,
-      base,
-      // 初期値より高ければ振り分け済みとみなす（初期値のままは未習得）
-      learned: base == null ? true : value > base,
-    });
+  // 技能：カテゴリごとの static + additional。値は
+  // 初期値（defaultPoint、無ければ標準初期値）＋振り分けポイント合計
+  const skills: Skill[] = [];
+  for (const cat of [
+    "battleSkills",
+    "searchSkills",
+    "actionSkills",
+    "negotiationSkills",
+    "knowledgeSkills",
+  ]) {
+    const group = obj(sheet[cat]);
+    for (const raw of [...arr(group.static), ...arr(group.additional)]) {
+      const s = obj(raw);
+      let sname = str(s.name).trim();
+      if (!sname) continue;
+      const additionalName = str(s.additionalName).trim();
+      if (additionalName && !sname.includes(additionalName))
+        sname = `${sname}（${additionalName}）`;
+      const base =
+        num(s.defaultPoint) ?? standardSkillBase(sname, edition, ab) ?? 0;
+      const points =
+        (num(s.professionPoint) ?? 0) +
+        (num(s.interestPoint) ?? 0) +
+        (num(s.growthPoint) ?? 0) +
+        (num(s.otherPoint) ?? 0);
+      const value = num(s.sumPoint) ?? base + points;
+      skills.push({ name: sname, value, base, learned: points > 0 || value > base });
+    }
   }
-  data.skills = [...seenSkills.values()];
-  const san = num(vis.match(/SAN[^0-9]{0,6}(\d{1,3})/)?.[1]);
-  data.derived = is7 ? derived7(ab, san, null, null) : derived6(ab, san, null);
-  data.memo = vis.slice(0, 8000);
+  data.skills = skills;
+  const san = num(abilities.sanCurrent);
+  const mythos =
+    skills.find((s) => s.name.startsWith("クトゥルフ神話"))?.value ?? null;
+  const luck = num(obj(abilities.luck).value);
+  data.derived = is7
+    ? derived7(ab, san, mythos, luck)
+    : derived6(ab, san, mythos, str(abilities.userDB) || undefined);
+  data.weapons = arr(sheet.battle)
+    .map((raw) => {
+      const w = obj(raw);
+      const detail = [
+        str(w.range) && `射程${str(w.range)}`,
+        str(w.time) && `回数${str(w.time)}`,
+        str(w.ammoAmount) && `装弾数${str(w.ammoAmount)}`,
+        str(w.endurance) && `耐久力${str(w.endurance)}`,
+        str(w.failure) && `故障${str(w.failure)}`,
+        str(w.detail),
+      ]
+        .filter(Boolean)
+        .join(" / ");
+      return {
+        name: str(w.name),
+        value: str(w.probability),
+        damage: str(w.damage),
+        detail,
+      };
+    })
+    .filter((w) => w.name);
+  data.items = arr(sheet.belongings)
+    .map((raw) => {
+      const it = obj(raw);
+      return {
+        name: str(it.name),
+        count: str(it.quantity),
+        detail: str(it.detail),
+      };
+    })
+    .filter((it) => it.name);
+  data.profile = (
+    [
+      ["読み", str(profile.furi)],
+      ["身長", str(profile.height)],
+      ["体重", str(profile.weight)],
+      ["出身", str(profile.from)],
+      ["髪の色", str(profile.hairColor)],
+      ["瞳の色", str(profile.eyeColor)],
+      ["肌の色", str(profile.skinColor)],
+      ["タグ", str(profile.tag) || str(root.tag)],
+    ] as [string, string][]
+  )
+    .filter(([, v]) => v)
+    .map(([label, value]) => ({ label, value }));
+  data.memo = str(sheet.memo);
+  const icons = arr(profile.icons);
+  const imageUrl = icons.length ? str(obj(icons[0]).url) || null : null;
+  const color =
+    str(obj(sheet.theme).themeColor) || str(profile.themeColor) || null;
   return {
     source: "iachara",
     sourceUrl: `https://iachara.com/view/${id}`,
     name,
-    occupation: vis.match(/職業[:：]\s*(.+)/)?.[1]?.trim() ?? "",
-    age: parseAge(vis.match(/年齢[:：]\s*(\d+)/)?.[1]),
-    gender: vis.match(/性別[:：]\s*(\S+)/)?.[1]?.trim() ?? "",
-    lost: false,
-    edition: is7 ? "7版" : "6版",
-    imageUrl: ogContent(text, "image"),
-    color: null,
+    occupation: str(profile.profession),
+    age: parseAge(profile.age),
+    gender: str(profile.sex),
+    lost: profile.isLost === true,
+    edition,
+    imageUrl,
+    color,
     data,
-    rawText: vis.slice(0, 60000),
+    rawText: JSON.stringify(sheet).slice(0, 60000),
   };
 }
 
@@ -2572,6 +2722,7 @@ CREATE TABLE sheets (
 - [ ] スペース名「キャラシバックアップ」で作成され、初期表示が登録済み0件＋サンプルURL4件である
 - [ ] 見出し「キャラシを控えておく」、説明文、注釈文がこのファイルの文言どおり表示される
 - [ ] 分類「自分／他人」を選んでURLを読み込め、複数行まとめて読み込みもできる
+- [ ] いあきゃらの閲覧URL（例：https://iachara.com/view/16001841）が公式API経由で読み込め、名前・能力値・技能・持ち物・メモ・アイコン・テーマカラーが入る
 - [ ] サンプル4件が「試しに読み込む」で取り込め、カードに立ち絵が全身収まって表示される（保管所サンプルは立ち絵なしで頭文字プレースホルダ）
 - [ ] 検索とドロップダウン5個（分類・性別・年代・ロスト・サイト）で絞り込め、「クリア」で戻る。スマホ幅でも横にはみ出さない
 - [ ] 詳細で能力値・技能・武器・持ち物・メモが見え、「再読み込み（成長反映）」で同じURLが上書き更新される
