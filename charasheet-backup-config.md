@@ -25,6 +25,9 @@
 - 立ち絵は画像URLだけ保存してサムネ表示する（画像ファイル自体は保存しない）。読み込みに失敗した画像は、名前の頭文字を大きく表示するプレースホルダに切り替える。
 - いあきゃらは閲覧ページのHTML解析では取得できない（JS描画のため名前等がHTMLに入っていない）。公式API `apiv3.iachara.com` 経由で取得する：`POST /v3/auth/guestToken` でゲストトークンを取り、Firebase Auth（identitytoolkit `accounts:signInWithCustomToken`）でIDトークンに交換し、`GET /v3/charasheet/<id>` をBearer認証で読む。FirebaseのWeb APIキーは閲覧ページのJSバンドルから実行時に取得し、IDトークンと一緒にキャッシュする。プロフィール・能力値・技能（初期値＋職業／興味／成長／その他の振り分けポイント）・派生値・武器・持ち物・メモ・アイコン・テーマカラーを取り込む。
 - いあきゃらが障害・到達不可のときは、その旨のエラーメッセージを返す（コード内の文言どおり）。
+- 作成日・更新日・読み仮名の取得：いあきゃらは作成日・更新日・読み仮名（profile.furi）、キャラッシュは更新日時・読み仮名（shared.nameKana）、ナコタスは更新日（「最終更新」表示）と読み仮名（名前の下に表示されるもの。RSC内のキーと表示テキストの両方から拾う）を取得する。ナコタスで読み仮名が無い場合は「なし確認済み」として記録し、取得ボタンを残さない。キャラエノとキャラクター保管所は日付取得不可で、日付なしとして並び替えでは最後に置く。
+- サーバーアクション `importSheetsBulk` で複数URLをまとめて読み込める（最大500件、ownerType既定self、同時6件まで並行取得、同じURLは上書き更新、重複URLは1回だけ処理）。結果は successCount と failedUrls だけを返し、シート全文は返さない。
+- 既存シートの日付・読み仮名が未取得の場合は、一覧の「作成日・更新日・読み仮名を取得」ボタン（サーバーアクション `refreshSheetDates`）で元サイトから補完する。対象はいあきゃら／キャラッシュ／ナコタスのみ。
 
 ### 一覧・検索・絞り込み
 
@@ -32,7 +35,9 @@
 - 年代は年齢から自動判定（10〜19歳＝10代、20〜29歳＝20代、30〜39歳＝30代、それ以外・不明＝その他）。性別は文字列に「女／男」を含むかで判定し、それ以外は「その他」。
 - 件数表示「○件 / 全○件」。0件時は破線枠で「まだキャラシがありません」「上の欄に閲覧URLを貼って読み込んでください。下のサンプルでも試せます。」、絞り込み結果0件時は「絞り込みに合うキャラシがありません（全○件）」。
 - カードはグリッド表示（スマホ2列、sm 3列、lg 4列）。カード上部は立ち絵を縦長3:4枠に全身が収まるよう `object-contain` で表示（切り取らない）。下に名前（明朝系フォント）、ロスト時は赤バッジ「ロスト」、職業・年齢・性別、サイト名バッジ（サイトごとの色）、自分／他人・版（6版／7版）。
-- 一覧は更新日時の新しい順。
+- 一覧は並び替えできる：「50音順（あ→ん）」「50音順（ん→あ）」「作成日（新しい順／古い順）」「更新日（新しい順／古い順）」「読み込み順」。初期表示は50音順（あ→ん）で、選択は localStorage（キー `charasheet-sort`）に保持して次回も使う。50音順は読み仮名がある場合は読みで、無い場合は名前で判別する（カタカナはひらがなに寄せる）。日付なしのシートは作成日・更新日順では向きによらず最後。
+- 並び替えセレクトの横に案内文「50音順は読み仮名（いあきゃら・キャラッシュ・ナコタス）がある場合は読みで並びます」を表示する。未取得の日付・読み仮名がある場合だけ「作成日・更新日・読み仮名を取得」ボタンを出す。
+- カードには読み仮名がある場合に名前の下へ小さく表示し、作成日順／更新日順のときは「作成 YYYY/M/D」「更新 YYYY/M/D」も表示する。
 
 ### 詳細画面
 
@@ -67,9 +72,9 @@
 
 ## データモデル
 
-`sheets` テーブル1つだけ。列はマイグレーションSQLどおり：id、source（iachara／hokanjo／charaeno／charash／nakotas）、source_url（ユニーク）、owner_type（self／other）、name、occupation、age、gender、lost、edition、image_url、color、data_json（プロフィール・能力値・派生値・技能・武器・持ち物・メモ）、raw_text、imported_at、updated_at。
+`sheets` テーブル1つだけ。列はマイグレーションSQLどおり：id、source（iachara／hokanjo／charaeno／charash／nakotas）、source_url（ユニーク）、owner_type（self／other）、name、occupation、age、gender、lost、edition、image_url、color、reading_kana（読み仮名）、reading_kana_checked（読み仮名なし確認済みフラグ）、source_created_at（元サイトの作成日）、source_updated_at（元サイトの更新日）、data_json（プロフィール・能力値・派生値・技能・武器・持ち物・メモ）、raw_text、imported_at、updated_at。
 
-サーバーアクションは4つだけ：`listSheets`（更新日時の新しい順に全件）、`importSheet`（URL判定→取得・解析→初期値技能補完→同じURLは上書き）、`updateSheetMeta`（自分／他人・ロスト・性別・年齢）、`deleteSheet`（完全削除）。いずれも閲覧者による制限は付けない。
+サーバーアクションは6つ：`listSheets`（全件。並び替えはクライアント側）、`importSheet`（URL判定→取得・解析→初期値技能補完→同じURLは上書き）、`importSheetsBulk`（複数URL最大500件・同時6件並行・結果は successCount と failedUrls のみ）、`refreshSheetDates`（既存シートの作成日・更新日・読み仮名を元サイトから補完）、`updateSheetMeta`（自分／他人・ロスト・性別・年齢）、`deleteSheet`（完全削除）。いずれも閲覧者による制限は付けない。
 
 ---
 
@@ -226,7 +231,7 @@ export type { ApiRequest, ApiResponse } from "@hatch/space-sdk/client";
 ### `client/src/App.tsx`
 
 ```tsx
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -251,6 +256,56 @@ const SOURCE_COLOR: Record<Sheet["source"], string> = {
   charash: "#2563eb",
   nakotas: "#0f766e",
 };
+
+// ---------- 並び替え ----------
+type SortKey =
+  | "kana-asc" | "kana-desc"
+  | "created-desc" | "created-asc"
+  | "updated-desc" | "updated-asc"
+  | "imported";
+const SORT_OPTIONS: { value: SortKey; label: string }[] = [
+  { value: "kana-asc", label: "50音順（あ→ん）" },
+  { value: "kana-desc", label: "50音順（ん→あ）" },
+  { value: "created-desc", label: "作成日（新しい順）" },
+  { value: "created-asc", label: "作成日（古い順）" },
+  { value: "updated-desc", label: "更新日（新しい順）" },
+  { value: "updated-asc", label: "更新日（古い順）" },
+  { value: "imported", label: "読み込み順" },
+];
+/** 50音判別用キー：読み仮名があれば読み、無ければ名前。カタカナはひらがなに寄せる */
+function kanaKey(s: Sheet): string {
+  return (s.readingKana || s.name)
+    .replace(/[\s　]/g, "")
+    .replace(/[ァ-ヶ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60));
+}
+function sortSheets(list: Sheet[], sort: SortKey): Sheet[] {
+  const byKana = (a: Sheet, b: Sheet) =>
+    kanaKey(a).localeCompare(kanaKey(b), "ja") || a.name.localeCompare(b.name, "ja");
+  // 日付なし（キャラエノ・保管所等）は向きによらず最後
+  const byDate = (get: (s: Sheet) => string | null, dir: 1 | -1) =>
+    (a: Sheet, b: Sheet) => {
+      const da = get(a), db = get(b);
+      if (!da && !db) return byKana(a, b);
+      if (!da) return 1;
+      if (!db) return -1;
+      return dir * (Date.parse(da) - Date.parse(db)) || byKana(a, b);
+    };
+  const cmp: Record<SortKey, (a: Sheet, b: Sheet) => number> = {
+    "kana-asc": byKana,
+    "kana-desc": (a, b) => -byKana(a, b),
+    "created-desc": byDate((s) => s.sourceCreatedAt, -1),
+    "created-asc": byDate((s) => s.sourceCreatedAt, 1),
+    "updated-desc": byDate((s) => s.sourceUpdatedAt, -1),
+    "updated-asc": byDate((s) => s.sourceUpdatedAt, 1),
+    imported: byDate((s) => s.importedAt, -1),
+  };
+  return [...list].sort(cmp[sort]);
+}
+function fmtDate(iso: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
+}
 
 // サンプルはすべて、このツールの確認用に作成した「サンプル探索者」。
 // 第三者のシートをサンプルとして載せないこと。
@@ -982,10 +1037,41 @@ export function App() {
   const [fAge, setFAge] = useState("all");
   const [fLost, setFLost] = useState<"all" | "lost" | "alive">("all");
   const [fSource, setFSource] = useState<"all" | Sheet["source"]>("all");
+  const [sort, setSort] = useState<SortKey>(() => {
+    const saved = localStorage.getItem("charasheet-sort");
+    return SORT_OPTIONS.some((o) => o.value === saved)
+      ? (saved as SortKey)
+      : "kana-asc";
+  });
+  useEffect(() => {
+    localStorage.setItem("charasheet-sort", sort);
+  }, [sort]);
+  const [refreshing, setRefreshing] = useState(false);
+  const needsMeta = sheets.some(
+    (s) =>
+      (s.source === "iachara" || s.source === "charash" || s.source === "nakotas") &&
+      (!s.sourceUpdatedAt ||
+        (s.source === "iachara" && !s.sourceCreatedAt) ||
+        !s.readingKanaChecked),
+  );
+  const doRefreshDates = async () => {
+    setRefreshing(true);
+    try {
+      const r = await api.refreshSheetDates({});
+      setMessages([
+        `作成日・更新日・読み仮名を${r.updatedCount}件取得しました` +
+          (r.failedUrls.length ? `（失敗${r.failedUrls.length}件）` : ""),
+      ]);
+      queryClient.invalidateQueries({ queryKey: ["sheets"] });
+    } catch {
+      setMessages(["作成日・更新日・読み仮名の取得に失敗しました"]);
+    }
+    setRefreshing(false);
+  };
 
   const filtered = useMemo(
     () =>
-      sheets.filter((s) => {
+      sortSheets(sheets.filter((s) => {
         if (fOwner !== "all" && s.ownerType !== fOwner) return false;
         if (fGender !== "all" && genderGroup(s.gender) !== fGender) return false;
         if (fAge !== "all" && ageGroup(s.age) !== fAge) return false;
@@ -998,8 +1084,8 @@ export function App() {
         )
           return false;
         return true;
-      }),
-    [sheets, fOwner, fGender, fAge, fLost, fSource, search],
+      }), sort),
+    [sheets, fOwner, fGender, fAge, fLost, fSource, search, sort],
   );
 
   const selected = sheets.find((s) => s.id === selectedId) ?? null;
@@ -1198,6 +1284,38 @@ export function App() {
               </div>
             </section>
 
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <label htmlFor="sort" className="text-sm text-[var(--dim)]">
+                並び替え
+              </label>
+              <select
+                id="sort"
+                aria-label="並び替え"
+                value={sort}
+                onChange={(e) => setSort(e.target.value as SortKey)}
+                className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 text-sm"
+              >
+                {SORT_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+              {needsMeta && (
+                <button
+                  type="button"
+                  onClick={doRefreshDates}
+                  disabled={refreshing}
+                  className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 text-sm disabled:opacity-50"
+                >
+                  {refreshing ? "取得中…" : "作成日・更新日・読み仮名を取得"}
+                </button>
+              )}
+              <span className="text-xs text-[var(--dim)]">
+                50音順は読み仮名（いあきゃら・キャラッシュ・ナコタス）がある場合は読みで並びます
+              </span>
+            </div>
+
             <section className="mt-3" aria-label="キャラシ一覧">
               {sheetsQuery.isPending ? (
                 <p className="text-[var(--dim)]">読み込み中…</p>
@@ -1240,6 +1358,11 @@ export function App() {
                               </span>
                             )}
                           </div>
+                          {s.readingKana && (
+                            <p className="truncate text-xs text-[var(--dim)]">
+                              {s.readingKana}
+                            </p>
+                          )}
                           <p className="truncate text-xs text-[var(--dim)]">
                             {[s.occupation, s.age != null && `${s.age}歳`, s.gender]
                               .filter(Boolean)
@@ -1257,6 +1380,14 @@ export function App() {
                               {s.edition ? `・${s.edition}` : ""}
                             </span>
                           </p>
+                          {(sort.startsWith("created") && s.sourceCreatedAt) ||
+                          (sort.startsWith("updated") && s.sourceUpdatedAt) ? (
+                            <p className="mt-0.5 text-xs text-[var(--dim)]">
+                              {sort.startsWith("created")
+                                ? `作成 ${fmtDate(s.sourceCreatedAt)}`
+                                : `更新 ${fmtDate(s.sourceUpdatedAt)}`}
+                            </p>
+                          ) : null}
                         </div>
                       </button>
                     ))}
@@ -1327,6 +1458,10 @@ export const sheets = sqliteTable("sheets", {
   edition: text("edition").notNull().default(""),
   imageUrl: text("image_url"),
   color: text("color"),
+  readingKana: text("reading_kana"),
+  readingKanaChecked: integer("reading_kana_checked").notNull().default(0),
+  sourceCreatedAt: integer("source_created_at", { mode: "timestamp_ms" }),
+  sourceUpdatedAt: integer("source_updated_at", { mode: "timestamp_ms" }),
   dataJson: text("data_json").notNull(),
   rawText: text("raw_text").notNull().default(""),
   importedAt: integer("imported_at", { mode: "timestamp_ms" })
@@ -1390,6 +1525,11 @@ const sheetSchema = z.object({
   edition: z.string(),
   imageUrl: z.string().nullable(),
   color: z.string().nullable(),
+  readingKana: z.string().nullable(),
+  readingKanaChecked: z.boolean(),
+  sourceCreatedAt: z.string().nullable(),
+  sourceUpdatedAt: z.string().nullable(),
+  importedAt: z.string(),
   data: sheetDataSchema,
   updatedAt: z.string(),
 });
@@ -1430,6 +1570,11 @@ function toSheet(row: SheetRow): z.infer<typeof sheetSchema> {
     edition,
     imageUrl: row.imageUrl,
     color: row.color,
+    readingKana: row.readingKana,
+    readingKanaChecked: row.readingKanaChecked === 1,
+    sourceCreatedAt: row.sourceCreatedAt?.toISOString() ?? null,
+    sourceUpdatedAt: row.sourceUpdatedAt?.toISOString() ?? null,
+    importedAt: row.importedAt.toISOString(),
     data,
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -1458,6 +1603,11 @@ interface Parsed {
   edition: string;
   imageUrl: string | null;
   color: string | null;
+  readingKana: string | null;
+  // 読み仮名が無いことを確認済みか（ナコタス等で取得ボタンを残さないため）
+  readingKanaChecked: boolean;
+  sourceCreatedAt: Date | null;
+  sourceUpdatedAt: Date | null;
   data: SheetData;
   rawText: string;
 }
@@ -1493,6 +1643,26 @@ function obj(v: unknown): Record<string, unknown> {
 function arr(v: unknown): unknown[] {
   return Array.isArray(v) ? v : [];
 }
+function parseDateValue(v: unknown): Date | null {
+  if (typeof v === "number" && v > 0) {
+    const d = new Date(v < 1e12 ? v * 1000 : v);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  if (typeof v !== "string" || !v.trim()) return null;
+  const s = v.trim().replace(/\//g, "-").replace(" ", "T");
+  const d = new Date(/T/.test(s) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(s) ? `${s}+09:00` : s);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+/** オブジェクト群からキー名パターンに合う日付を探す */
+function findDate(objs: Record<string, unknown>[], re: RegExp): Date | null {
+  for (const o of objs)
+    for (const [k, v] of Object.entries(o))
+      if (re.test(k)) { const d = parseDateValue(v); if (d) return d; }
+  return null;
+}
+const CREATED_RE = /creat|作成/i;
+const UPDATED_RE = /updat|modified|更新/i;
+
 function parseAge(v: unknown): number | null {
   const n = num(v);
   return n != null && n >= 0 && n <= 999 ? Math.floor(n) : null;
@@ -1867,6 +2037,10 @@ async function parseHokanjo(url: URL): Promise<Parsed> {
     edition: "6版",
     imageUrl: null,
     color: null,
+    readingKana: null,
+    readingKanaChecked: true,
+    sourceCreatedAt: null,
+    sourceUpdatedAt: null,
     data,
     rawText: t.slice(0, 60000),
   };
@@ -1988,6 +2162,10 @@ async function parseCharaeno(url: URL): Promise<Parsed> {
     edition,
     imageUrl: str(f.portraitURL) || ogContent(text, "image"),
     color: null,
+    readingKana: null,
+    readingKanaChecked: true,
+    sourceCreatedAt: null,
+    sourceUpdatedAt: null,
     data,
     rawText: JSON.stringify(f).slice(0, 60000),
   };
@@ -2171,6 +2349,10 @@ async function parseCharash(url: URL): Promise<Parsed> {
     edition,
     imageUrl: `https://charash.jp/api/sheets/${id}/image`,
     color: str(shared.imageColor) || null,
+    readingKana: str(shared.nameKana).trim() || null,
+    readingKanaChecked: true,
+    sourceCreatedAt: null,
+    sourceUpdatedAt: findDate([root, doc, shared, sys], UPDATED_RE),
     data,
     rawText: text.slice(0, 60000),
   };
@@ -2320,6 +2502,25 @@ async function parseNakotas(url: URL): Promise<Parsed> {
     data.memo = memo.trim();
   }
 
+  // 読み仮名は名前の下に表示される。RSC内のキーと表示テキスト両方から拾い、
+  // 無い場合は「なし確認済み」として記録する（取得ボタンを残さない）
+  const kanaFromJson =
+    str(character.nameKana) || str(character.kana) || str(character.furigana) ||
+    str(identity.nameKana) || str(identity.kana) || str(identity.furigana) ||
+    unescaped.match(/"(?:nameKana|name_kana|furigana|kana)":"([^"]+)"/)?.[1] || "";
+  const visLines = vis.split("\n").map((l) => l.trim()).filter(Boolean);
+  const nameIdx = visLines.indexOf(name);
+  const kanaLine = nameIdx >= 0 ? visLines[nameIdx + 1] ?? "" : "";
+  const readingKana =
+    kanaFromJson.trim() ||
+    (/^[ぁ-んァ-ヶー\s]+$/.test(kanaLine) ? kanaLine.replace(/\s+/g, "") : "") ||
+    null;
+  if (readingKana && !data.profile.some((p) => p.label === "読み"))
+    data.profile.unshift({ label: "読み", value: readingKana });
+  const updatedMatch = vis.match(/最終更新[^0-9]*(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})/);
+  const sourceUpdatedAt = updatedMatch
+    ? parseDateValue(`${updatedMatch[1]}-${updatedMatch[2]}-${updatedMatch[3]}`)
+    : findDate([character, identity], UPDATED_RE);
   return {
     source: "nakotas",
     sourceUrl: `https://nakotas.app/c/${id}`,
@@ -2331,6 +2532,10 @@ async function parseNakotas(url: URL): Promise<Parsed> {
     edition,
     imageUrl: ogContent(text, "image"),
     color: null,
+    readingKana,
+    readingKanaChecked: true,
+    sourceCreatedAt: null,
+    sourceUpdatedAt,
     data,
     rawText: vis.slice(0, 60000),
   };
@@ -2542,6 +2747,10 @@ async function parseIachara(url: URL): Promise<Parsed> {
     edition,
     imageUrl,
     color,
+    readingKana: str(profile.furi).trim() || null,
+    readingKanaChecked: true,
+    sourceCreatedAt: findDate([root, sheet, profile], CREATED_RE),
+    sourceUpdatedAt: findDate([root, sheet, profile], UPDATED_RE),
     data,
     rawText: JSON.stringify(sheet).slice(0, 60000),
   };
@@ -2563,6 +2772,40 @@ async function parseByUrl(rawUrl: string): Promise<Parsed> {
   throw new Error(
     "対応していないサイトです（いあきゃら／キャラクター保管所／キャラエノ／キャラッシュ／ナコタス）",
   );
+}
+
+
+// ---------- 保存（単体・一括共通） ----------
+// ctx は defineAction のハンドラ引数（db() だけ使う）
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Ctx = { db: <T>() => any };
+async function saveParsed(ctx: Ctx, parsed: Parsed, ownerType: "self" | "other") {
+  parsed.data = fillInitialSkills(parsed.data, parsed.edition);
+  const db = ctx.db<typeof schema>();
+  const existing = await db.select().from(schema.sheets)
+    .where(eq(schema.sheets.sourceUrl, parsed.sourceUrl)).limit(1);
+  const now = new Date();
+  const values = {
+    source: parsed.source, sourceUrl: parsed.sourceUrl, ownerType,
+    name: parsed.name, occupation: parsed.occupation, age: parsed.age,
+    gender: parsed.gender,
+    lost: existing[0] ? existing[0].lost : parsed.lost ? 1 : 0,
+    edition: parsed.edition, imageUrl: parsed.imageUrl, color: parsed.color,
+    readingKana: parsed.readingKana,
+    readingKanaChecked: parsed.readingKanaChecked ? 1 : 0,
+    sourceCreatedAt: parsed.sourceCreatedAt,
+    sourceUpdatedAt: parsed.sourceUpdatedAt,
+    dataJson: JSON.stringify(parsed.data), rawText: parsed.rawText, updatedAt: now,
+  };
+  let row: SheetRow | undefined;
+  if (existing[0]) {
+    [row] = await db.update(schema.sheets).set(values)
+      .where(eq(schema.sheets.id, existing[0].id)).returning();
+  } else {
+    [row] = await db.insert(schema.sheets)
+      .values({ ...values, importedAt: now }).returning();
+  }
+  return { row, existed: !!existing[0] };
 }
 
 // ---------- Actions ----------
@@ -2599,7 +2842,6 @@ export const Actions = {
       let parsed: Parsed;
       try {
         parsed = await parseByUrl(args.url);
-        parsed.data = fillInitialSkills(parsed.data, parsed.edition);
       } catch (e) {
         return {
           ok: false,
@@ -2607,51 +2849,109 @@ export const Actions = {
           sheet: null,
         };
       }
-      const db = ctx.db<typeof schema>();
-      const existing = await db
-        .select()
-        .from(schema.sheets)
-        .where(eq(schema.sheets.sourceUrl, parsed.sourceUrl))
-        .limit(1);
-      const now = new Date();
-      const values = {
-        source: parsed.source,
-        sourceUrl: parsed.sourceUrl,
-        ownerType: args.ownerType,
-        name: parsed.name,
-        occupation: parsed.occupation,
-        age: parsed.age,
-        gender: parsed.gender,
-        // ロストは手動編集を尊重し、再取り込みでは上書きしない（新規時のみ反映）
-        lost: existing[0] ? existing[0].lost : parsed.lost ? 1 : 0,
-        edition: parsed.edition,
-        imageUrl: parsed.imageUrl,
-        color: parsed.color,
-        dataJson: JSON.stringify(parsed.data),
-        rawText: parsed.rawText,
-        updatedAt: now,
-      };
-      let row: SheetRow | undefined;
-      if (existing[0]) {
-        [row] = await db
-          .update(schema.sheets)
-          .set(values)
-          .where(eq(schema.sheets.id, existing[0].id))
-          .returning();
-      } else {
-        [row] = await db
-          .insert(schema.sheets)
-          .values({ ...values, importedAt: now })
-          .returning();
-      }
+      const { row, existed } = await saveParsed(ctx, parsed, args.ownerType);
       ctx.invalidateQueries();
       return {
         ok: true,
-        message: existing[0]
+        message: existed
           ? `「${parsed.name}」を更新しました`
           : `「${parsed.name}」を読み込みました`,
         sheet: row ? toSheet(row) : null,
       };
+    },
+  }),
+
+  importSheetsBulk: defineAction({
+    description:
+      "複数の閲覧URLをまとめて読み込んで保存する（同じURLは上書き更新）。結果は成功数と失敗したURLだけを返す",
+    request: z.object({
+      urls: z.array(z.string().trim().min(1).max(2000)).min(1).max(500),
+      ownerType: z.enum(["self", "other"]).default("self"),
+    }),
+    response: z.object({
+      successCount: z.number(),
+      failedUrls: z.array(z.string()),
+    }),
+    async handler(ctx, args) {
+      const urls = [...new Set(args.urls.map((u) => u.trim()).filter(Boolean))];
+      const failedUrls: string[] = [];
+      let successCount = 0;
+      let i = 0;
+      // 同時6件まで並行取得。シート全文は返さず成功数と失敗URLだけ返す
+      await Promise.all(
+        Array.from({ length: Math.min(6, urls.length) }, async () => {
+          while (i < urls.length) {
+            const url = urls[i++] as string;
+            try {
+              const parsed = await parseByUrl(url);
+              await saveParsed(ctx, parsed, args.ownerType);
+              successCount++;
+            } catch {
+              failedUrls.push(url);
+            }
+          }
+        }),
+      );
+      ctx.invalidateQueries();
+      return { successCount, failedUrls };
+    },
+  }),
+
+  refreshSheetDates: defineAction({
+    description:
+      "作成日・更新日・読み仮名が未取得のキャラシについて、元サイトから取得して保存する",
+    request: z.object({}),
+    response: z.object({
+      updatedCount: z.number(),
+      failedUrls: z.array(z.string()),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.sheets);
+      // 日付・読み仮名が取れるのは いあきゃら／キャラッシュ／ナコタス のみ。
+      // キャラエノ・キャラクター保管所は日付取得不可なので対象にしない
+      const targets = rows.filter(
+        (r) =>
+          (r.source === "iachara" || r.source === "charash" || r.source === "nakotas") &&
+          (!r.sourceUpdatedAt ||
+            (r.source === "iachara" && !r.sourceCreatedAt) ||
+            r.readingKanaChecked !== 1),
+      );
+      const failedUrls: string[] = [];
+      let updatedCount = 0;
+      let i = 0;
+      await Promise.all(
+        Array.from({ length: Math.min(6, targets.length) }, async () => {
+          while (i < targets.length) {
+            const row = targets[i++] as SheetRow;
+            try {
+              const parsed = await parseByUrl(row.sourceUrl);
+              let dataJson = row.dataJson;
+              if (parsed.readingKana) {
+                try {
+                  const data = sheetDataSchema.parse(JSON.parse(row.dataJson));
+                  if (!data.profile.some((p) => p.label === "読み")) {
+                    data.profile.unshift({ label: "読み", value: parsed.readingKana });
+                    dataJson = JSON.stringify(data);
+                  }
+                } catch { /* 既存データが壊れていればそのまま */ }
+              }
+              await db.update(schema.sheets).set({
+                readingKana: parsed.readingKana,
+                readingKanaChecked: parsed.readingKanaChecked ? 1 : 0,
+                sourceCreatedAt: parsed.sourceCreatedAt ?? row.sourceCreatedAt,
+                sourceUpdatedAt: parsed.sourceUpdatedAt ?? row.sourceUpdatedAt,
+                dataJson,
+              }).where(eq(schema.sheets.id, row.id));
+              updatedCount++;
+            } catch {
+              failedUrls.push(row.sourceUrl);
+            }
+          }
+        }),
+      );
+      ctx.invalidateQueries();
+      return { updatedCount, failedUrls };
     },
   }),
 
@@ -2708,6 +3008,10 @@ CREATE TABLE sheets (
   edition TEXT NOT NULL DEFAULT '',
   image_url TEXT,
   color TEXT,
+  reading_kana TEXT,
+  reading_kana_checked INTEGER NOT NULL DEFAULT 0,
+  source_created_at INTEGER,
+  source_updated_at INTEGER,
   data_json TEXT NOT NULL,
   raw_text TEXT NOT NULL DEFAULT '',
   imported_at INTEGER NOT NULL,
@@ -2731,4 +3035,8 @@ CREATE TABLE sheets (
 - [ ] 分類の編集（自分／他人・ロスト・性別・年齢）が保存できる
 - [ ] 完全削除で確認が出て、削除後は一覧から消える
 - [ ] ライト／ダーク両方で、このファイルの色指定どおりの配色になっている
+- [ ] 並び替え（50音順あ→ん／ん→あ・作成日・更新日・読み込み順）ができ、初期表示が50音順で、選択が再読み込み後も保持される。読み仮名があるシートは読みで並ぶ
+- [ ] いあきゃらは作成日・更新日・読み仮名、キャラッシュは更新日時・読み仮名、ナコタスは更新日・読み仮名が取得でき、キャラエノ・保管所は日付なしで日付順の最後に並ぶ。読み仮名が無いナコタスでは取得ボタンが残らない
+- [ ] 未取得の日付・読み仮名がある既存シートで「作成日・更新日・読み仮名を取得」ボタンが出て、押すと補完される
+- [ ] `importSheetsBulk` で複数URL（重複含む）をまとめて読み込め、結果が successCount と failedUrls だけである
 - [ ] 公開リンク・閲覧専用モード・オーナー判定の制限がどこにも入っていない
